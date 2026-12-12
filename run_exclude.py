@@ -6,7 +6,8 @@ Formulas match us_exclude_screener_app.pyw (defaults):
 1. 日線 MCDX 籌碼 — SMA10(PC)<SMA10(LC)
 2. 日線 close < EMA200
 3. 日線 close < EMA50
-4. 市值 < 100M (unknown → skip)
+4. 市值 < 100M (Yahoo unknown → reference shares × session close; no shares → excluded;
+   Philip 2026-12-12)
 5. 日線 TD Sequential — S2 only
 6. 週線 TD Sequential — S1+S2
 7. 週線主力能量 — 做空 > 做多
@@ -52,6 +53,11 @@ OTHER_LISTED = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
 N, SMA, BATCH = 100, 10, 150
 MCAP_MAX = 100_000_000
 MCAP_WORKERS = 8
+# Philip 2026-12-12 20:41 JST (指原 letter mcap_unknown_policy): when Yahoo has no
+# market cap, compute reference shares_outstanding x session close; no shares ->
+# the name is excluded (04_mcap) instead of passing. Same reference file and
+# load rules as ExtraScan write_zhuli_lm_store.load_shares (ref_date 2026-12-01).
+MCAP_REF = Path(__file__).resolve().parent / "data" / "ALLUS_reference_market_cap.csv"
 DEFAULT_TD_D = {"S2"}
 DEFAULT_TD_W = {"S1", "S2"}
 PERIOD = "5y"
@@ -424,6 +430,80 @@ def fetch_mcap(sym: str) -> float | None:
     return None
 
 
+def load_shares(path: Path = MCAP_REF) -> dict[str, float]:
+    """{ticker: shares_outstanding} from the reference CSV (rows without shares dropped).
+
+    Same rules as ExtraScan write_zhuli_lm_store.load_shares: tickers upper-case
+    only (class-style rows with lowercase letters ignored), "." -> "-", shares > 0.
+    """
+    df = pd.read_csv(path, dtype={"ticker": str})
+    out: dict[str, float] = {}
+    for t, sh in zip(df["ticker"], pd.to_numeric(df["shares_outstanding"], errors="coerce")):
+        if not isinstance(t, str):
+            continue
+        t = t.strip()
+        if t != t.upper():
+            continue
+        t = t.replace(".", "-")
+        if pd.isna(sh) or sh <= 0:
+            continue
+        out[t] = float(sh)
+    return out
+
+
+def last_close(d: pd.DataFrame | None) -> tuple[float | None, str]:
+    """(close, bar date) of the latest bar with a valid Close."""
+    if d is None or d.empty or "Close" not in d.columns:
+        return None, ""
+    c = pd.to_numeric(d["Close"], errors="coerce").dropna()
+    c = c[c > 0]
+    if c.empty:
+        return None, ""
+    return float(c.iloc[-1]), str(bar_date(c.index[-1]))
+
+
+def mcap_decide(sym: str, yahoo_cap: float | None, d: pd.DataFrame | None,
+                shares: dict[str, float]) -> tuple[bool, dict | None]:
+    """Return (exclude, audit_row). audit_row is None when Yahoo had a cap.
+
+    Yahoo cap known: exclude iff cap < MCAP_MAX (unchanged).
+    Yahoo cap unknown: shares x latest close < MCAP_MAX -> exclude;
+    no shares (or no close) -> exclude with reason.
+    """
+    if yahoo_cap is not None:
+        return yahoo_cap < MCAP_MAX, None
+    sh = shares.get(sym)
+    close, bd = last_close(d)
+    row = {"symbol": sym, "shares": sh, "close": close, "bar_date": bd, "mcap": None}
+    if sh is None:
+        row.update(source="none", reason="no_shares", exclude=True)
+    elif close is None:
+        row.update(source="none", reason="no_close", exclude=True)
+    else:
+        cap = sh * close
+        row.update(mcap=cap, source="shares_x_close",
+                   reason="shares_x_close<100M" if cap < MCAP_MAX else "shares_x_close>=100M",
+                   exclude=cap < MCAP_MAX)
+    return bool(row["exclude"]), row
+
+
+def write_mcap_audit(rows: list[dict], out_dir: Path) -> None:
+    """Monthly-review artifacts: names with no Yahoo cap and how each was decided."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = sorted(rows, key=lambda r: r["symbol"])
+    fmt = lambda v: "" if v is None else (f"{v:.0f}" if isinstance(v, float) and v > 1e4 else str(v))
+    with (out_dir / "mcap_audit_unknown.csv").open("w", encoding="utf-8") as f:
+        f.write("symbol,shares,close,bar_date,mcap,source,reason,excluded\n")
+        for r in rows:
+            f.write(",".join([r["symbol"], fmt(r["shares"]), fmt(r["close"]), r["bar_date"],
+                              fmt(r["mcap"]), r["source"], r["reason"], str(r["exclude"])]) + "\n")
+    with (out_dir / "mcap_unknown_excluded.csv").open("w", encoding="utf-8") as f:
+        f.write("symbol,reason\n")
+        for r in rows:
+            if r["reason"] in ("no_shares", "no_close"):
+                f.write(f"{r['symbol']},{r['reason']}\n")
+
+
 # --- Yahoo download throttling / rate-limit retry (Philip 2026-11-11) ---------
 # Only the price-download path changed; gates, thresholds, universe and Sheet
 # targets are untouched. Coverage is logged as information only (no guard).
@@ -736,8 +816,10 @@ def main() -> int:
         if i % 500 == 0:
             print(f"scan {i}/{len(data)}", flush=True)
 
+    mcap_audit: list[dict] = []
     if "04_mcap" in want:
-        print(f"mcap check {len(data)}...", flush=True)
+        shares = load_shares()
+        print(f"mcap check {len(data)}... (ref shares n={len(shares)})", flush=True)
         with ThreadPoolExecutor(max_workers=MCAP_WORKERS) as ex:
             futs = {ex.submit(fetch_mcap, s): s for s in data}
             done = 0
@@ -750,8 +832,16 @@ def main() -> int:
                     cap = fut.result()
                 except Exception:
                     cap = None
-                if cap is not None and cap < MCAP_MAX:
+                exclude, row = mcap_decide(s, cap, data.get(s), shares)
+                if row is not None:
+                    mcap_audit.append(row)
+                if exclude:
                     gate_hits["04_mcap"].append(s)
+        n_ns = sum(1 for r in mcap_audit if r["reason"] in ("no_shares", "no_close"))
+        n_sx = sum(1 for r in mcap_audit if r["source"] == "shares_x_close")
+        n_sx_ex = sum(1 for r in mcap_audit if r["source"] == "shares_x_close" and r["exclude"])
+        print(f"MCAP_UNKNOWN yahoo_none={len(mcap_audit)} shares_x_close={n_sx} "
+              f"(excluded {n_sx_ex}) no_shares_excluded={n_ns}", flush=True)
 
     # Drop gates not requested
     for k in list(gate_hits):
@@ -761,6 +851,8 @@ def main() -> int:
     asof = ny_now().strftime("%Y-%m-%d %H:%M ET")
     out_dir = Path(args.out_dir)
     write_local(gate_hits, out_dir, asof)
+    if "04_mcap" in want:
+        write_mcap_audit(mcap_audit, out_dir)
 
     if not args.skip_sheets:
         maybe_write_sheets(gate_hits, Path(args.sheet_ids))
