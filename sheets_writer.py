@@ -70,11 +70,27 @@ def _ensure_grid(ws, need_rows: int, need_cols: int, margin: int = RESIZE_MARGIN
     ws.resize(rows=new_rows, cols=new_cols)
 
 
+def _verify_written(ws, rows: list[list[Any]]) -> None:
+    """Fail closed: column A must hold exactly len(rows) non-empty-tail cells and the last row must match."""
+    vals = [str(v) for v in ws.col_values(1)]
+    while vals and vals[-1] == "":
+        vals.pop()
+    want = [str(r[0]) if r else "" for r in rows]
+    if len(vals) != len(want) or vals[-1:] != want[-1:]:
+        raise RuntimeError(
+            f"Sheets: write verification FAILED on {getattr(ws, 'title', '?')}: "
+            f"sheet rows={len(vals)} expected={len(want)} (last sheet={vals[-1:]!r} expected={want[-1:]!r})"
+        )
+    print(f"Sheets: verified {getattr(ws, 'title', '?')} rows={len(vals)}", flush=True)
+
+
 def _clear_and_write(ws, rows: list[list[Any]]) -> None:
     ws.clear()
     if not rows:
         return
     _ensure_grid(ws, len(rows), max(len(r) for r in rows))
+    if int(getattr(ws, "row_count", len(rows)) or 0) < len(rows):
+        raise RuntimeError(f"Sheets: grid {ws.row_count} rows < needed {len(rows)} after resize")
     # write in chunks by row
     start = 0
     while start < len(rows):
@@ -85,6 +101,7 @@ def _clear_and_write(ws, rows: list[list[Any]]) -> None:
         ws.update(a1, chunk, value_input_option="RAW")
         start = end
         time.sleep(0.4)
+    _verify_written(ws, rows)
 
 
 DEFAULT_DUP_PRIORITY = [

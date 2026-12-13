@@ -21,6 +21,10 @@ class FakeWS:
     def clear(self):
         self.cells = {}
 
+    def col_values(self, col):
+        n = max(self.cells) if self.cells else 0
+        return [(self.cells[i][0] if i in self.cells else "") for i in range(1, n + 1)]
+
     def batch_clear(self, ranges):
         self.cells = {}
 
@@ -78,3 +82,23 @@ def test_ensure_grid_direct():
     assert ws.resized == []
     sw._ensure_grid(ws, 11, 5, margin=0)
     assert (ws.row_count, ws.col_count) == (11, 10)
+
+
+def test_combine_grows_past_55000_and_verifies():
+    ws = FakeWS(55000, 4, "combine")
+    rows = [["symbol", "gate"]] + [[f"S{i}", "g"] for i in range(59221)]
+    sw._clear_and_write(ws, rows)
+    assert ws.row_count == 59222 + sw.RESIZE_MARGIN_ROWS and ws.resized
+    assert len(ws.col_values(1)) == 59222
+
+
+class TruncatingWS(FakeWS):
+    def update(self, a1, values, value_input_option=None):
+        super().update(a1, values[:-1] if len(values) > 5 else values, value_input_option)
+
+
+def test_verification_fails_closed_on_truncation():
+    import pytest
+    ws = TruncatingWS(100, 4)
+    with pytest.raises(RuntimeError, match="verification FAILED"):
+        sw._clear_and_write(ws, [["symbol", "gate"]] + [[f"S{i}", "g"] for i in range(50)])
