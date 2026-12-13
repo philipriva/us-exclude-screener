@@ -6,8 +6,8 @@ Formulas match us_exclude_screener_app.pyw (defaults):
 1. 日線 MCDX 籌碼 — SMA10(PC)<SMA10(LC)
 2. 日線 close < EMA200
 3. 日線 close < EMA50
-4. 市值 < 100M (Yahoo unknown → reference shares × session close; no shares → excluded;
-   Philip 2026-12-12)
+4. 市值 <= 100M (reference shares × session close for ALL names; no shares/close → excluded;
+   Philip 2026-12-13, direction c)
 5. 日線 TD Sequential — S2 only
 6. 週線 TD Sequential — S1+S2
 7. 週線主力能量 — 做空 > 做多
@@ -52,11 +52,9 @@ NASDAQ_LISTED = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 OTHER_LISTED = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
 N, SMA, BATCH = 100, 10, 150
 MCAP_MAX = 100_000_000
-MCAP_WORKERS = 8
-# Philip 2026-12-12 20:41 JST (指原 letter mcap_unknown_policy): when Yahoo has no
-# market cap, compute reference shares_outstanding x session close; no shares ->
-# the name is excluded (04_mcap) instead of passing. Same reference file and
-# load rules as ExtraScan write_zhuli_lm_store.load_shares (ref_date 2026-12-01).
+# Philip 2026-12-13 13:56 JST (direction c): data/ALLUS_reference_market_cap.csv is the PRIMARY
+# market-cap source for every name: shares x session close; no shares -> excluded.
+# Same load rules as ExtraScan write_zhuli_lm_store.load_shares. Yahoo is not used.
 MCAP_REF = Path(__file__).resolve().parent / "data" / "ALLUS_reference_market_cap.csv"
 DEFAULT_TD_D = {"S2"}
 DEFAULT_TD_W = {"S1", "S2"}
@@ -412,24 +410,6 @@ def td_match(df: pd.DataFrame, codes: set[str]) -> bool:
     return False
 
 
-def fetch_mcap(sym: str) -> float | None:
-    try:
-        t = yf.Ticker(sym)
-        for getter in (
-            lambda: getattr(t.fast_info, "market_cap", None),
-            lambda: (t.info or {}).get("marketCap"),
-        ):
-            try:
-                v = getter()
-                if v is not None and float(v) > 0:
-                    return float(v)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return None
-
-
 def load_shares(path: Path = MCAP_REF) -> dict[str, float]:
     """{ticker: shares_outstanding} from the reference CSV (rows without shares dropped).
 
@@ -462,16 +442,13 @@ def last_close(d: pd.DataFrame | None) -> tuple[float | None, str]:
     return float(c.iloc[-1]), str(bar_date(c.index[-1]))
 
 
-def mcap_decide(sym: str, yahoo_cap: float | None, d: pd.DataFrame | None,
-                shares: dict[str, float]) -> tuple[bool, dict | None]:
-    """Return (exclude, audit_row). audit_row is None when Yahoo had a cap.
+def mcap_decide(sym: str, d: pd.DataFrame | None, shares: dict[str, float]) -> tuple[bool, dict]:
+    """Primary rule (Philip 2026-12-13 13:56 JST, direction c), for ALL names.
 
-    Yahoo cap known: exclude iff cap < MCAP_MAX (unchanged).
-    Yahoo cap unknown: shares x latest close < MCAP_MAX -> exclude;
-    no shares (or no close) -> exclude with reason.
+    mcap = reference shares x latest close. Excluded (04_mcap) when
+    mcap <= MCAP_MAX, or no shares, or no close. Yahoo is not consulted.
+    Returns (exclude, audit_row).
     """
-    if yahoo_cap is not None:
-        return yahoo_cap < MCAP_MAX, None
     sh = shares.get(sym)
     close, bd = last_close(d)
     row = {"symbol": sym, "shares": sh, "close": close, "bar_date": bd, "mcap": None}
@@ -481,18 +458,19 @@ def mcap_decide(sym: str, yahoo_cap: float | None, d: pd.DataFrame | None,
         row.update(source="none", reason="no_close", exclude=True)
     else:
         cap = sh * close
+        small = cap <= MCAP_MAX
         row.update(mcap=cap, source="shares_x_close",
-                   reason="shares_x_close<100M" if cap < MCAP_MAX else "shares_x_close>=100M",
-                   exclude=cap < MCAP_MAX)
+                   reason="shares_x_close<=100M" if small else "shares_x_close>100M",
+                   exclude=small)
     return bool(row["exclude"]), row
 
 
 def write_mcap_audit(rows: list[dict], out_dir: Path) -> None:
-    """Monthly-review artifacts: names with no Yahoo cap and how each was decided."""
+    """Monthly-review artifacts: mcap_audit.csv (every screened name) and mcap_unknown_excluded.csv (no shares / no close)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = sorted(rows, key=lambda r: r["symbol"])
     fmt = lambda v: "" if v is None else (f"{v:.0f}" if isinstance(v, float) and v > 1e4 else str(v))
-    with (out_dir / "mcap_audit_unknown.csv").open("w", encoding="utf-8") as f:
+    with (out_dir / "mcap_audit.csv").open("w", encoding="utf-8") as f:
         f.write("symbol,shares,close,bar_date,mcap,source,reason,excluded\n")
         for r in rows:
             f.write(",".join([r["symbol"], fmt(r["shares"]), fmt(r["close"]), r["bar_date"],
@@ -819,29 +797,16 @@ def main() -> int:
     mcap_audit: list[dict] = []
     if "04_mcap" in want:
         shares = load_shares()
-        print(f"mcap check {len(data)}... (ref shares n={len(shares)})", flush=True)
-        with ThreadPoolExecutor(max_workers=MCAP_WORKERS) as ex:
-            futs = {ex.submit(fetch_mcap, s): s for s in data}
-            done = 0
-            for fut in as_completed(futs):
-                s = futs[fut]
-                done += 1
-                if done % 200 == 0:
-                    print(f"mcap {done}/{len(data)}", flush=True)
-                try:
-                    cap = fut.result()
-                except Exception:
-                    cap = None
-                exclude, row = mcap_decide(s, cap, data.get(s), shares)
-                if row is not None:
-                    mcap_audit.append(row)
-                if exclude:
-                    gate_hits["04_mcap"].append(s)
-        n_ns = sum(1 for r in mcap_audit if r["reason"] in ("no_shares", "no_close"))
-        n_sx = sum(1 for r in mcap_audit if r["source"] == "shares_x_close")
-        n_sx_ex = sum(1 for r in mcap_audit if r["source"] == "shares_x_close" and r["exclude"])
-        print(f"MCAP_UNKNOWN yahoo_none={len(mcap_audit)} shares_x_close={n_sx} "
-              f"(excluded {n_sx_ex}) no_shares_excluded={n_ns}", flush=True)
+        print(f"mcap check {len(data)} (reference shares x close; ref n={len(shares)})", flush=True)
+        for s in data:
+            exclude, row = mcap_decide(s, data.get(s), shares)
+            mcap_audit.append(row)
+            if exclude:
+                gate_hits["04_mcap"].append(s)
+        by = {}
+        for r in mcap_audit:
+            by[r["reason"]] = by.get(r["reason"], 0) + 1
+        print(f"MCAP_REF screened={len(mcap_audit)} excluded={len(gate_hits['04_mcap'])} reasons={by}", flush=True)
 
     # Drop gates not requested
     for k in list(gate_hits):
