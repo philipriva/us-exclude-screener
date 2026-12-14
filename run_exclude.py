@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -110,17 +111,24 @@ def _dir(url: str) -> pd.DataFrame:
     return pd.read_csv(io.StringIO(t), sep="|", dtype=str)
 
 
+SEC_NAMES: dict[str, str] = {}   # normalized symbol -> Nasdaq Trader "Security Name" (filled by universe())
+
+
 def universe() -> list[str]:
     a = _dir(NASDAQ_LISTED).rename(columns={"Symbol": "sym"})
     b = _dir(OTHER_LISTED).rename(columns={"ACT Symbol": "sym"})
     pieces = []
     for df in (a, b):
-        use = [c for c in ("sym", "Test Issue") if c in df.columns]
+        use = [c for c in ("sym", "Test Issue", "Security Name") if c in df.columns]
         pieces.append(df[use])
     df = pd.concat(pieces).dropna(subset=["sym"])
     if "Test Issue" in df.columns:
         df = df[df["Test Issue"].fillna("N") == "N"]
     df = df[~df.sym.str.contains(r"[\$\^]")]
+    if "Security Name" in df.columns:
+        for sym, nm in zip(df.sym, df["Security Name"]):
+            if isinstance(nm, str):
+                SEC_NAMES[sym.strip().upper().replace(".", "-")] = nm
     return sorted({s.strip().upper().replace(".", "-") for s in df.sym})
 
 
@@ -452,52 +460,106 @@ def last_close(d: pd.DataFrame | None) -> tuple[float | None, str]:
     return float(c.iloc[-1]), str(bar_date(c.index[-1]))
 
 
-def mcap_decide(sym: str, d: pd.DataFrame | None, ref: dict[str, dict]) -> tuple[bool, dict]:
-    """Gate rule (Philip 2026-12-14 16:02 JST), for ALL names, reference file only:
+# Warrant / unit / right classification (Philip 2026-12-14 23:03 JST). Deterministic, from the
+# Nasdaq Trader "Security Name" (SEC_NAMES, filled by universe()) plus symbol conventions.
+# Listed MLP / LP *common* units (ET, MPLX, AB, ...) and trust units are real companies and are NOT
+# classified here. Operating-partnership units, SPAC units, equity/corporate units, warrants and
+# rights are.
+_RE_WARRANT = re.compile(r"\bwarrants?\b", re.I)
+_RE_RIGHT = re.compile(r"(?<!the )\brights?\b(?! to (?:receive|subscribe))", re.I)
+_RE_UNIT_SPAC = re.compile(r"\s-\s(?:units?)\.?\s*$", re.I)
+_RE_UNIT_STRUCT = re.compile(r"\b(?:tangible equity|equity|corporate) units?\b|\boperating partnership units\b", re.I)
+_RE_SYM_SUFFIX = re.compile(r"-(W|WS|WT|WW|U|UN|R|RT)$")
 
-    1. reference market_cap_usd present -> decide on it (no close needed);
-    2. else reference shares_outstanding present -> shares x latest close
-       (no close -> excluded);
-    3. else neither -> excluded.
-    Excluded when mcap <= MCAP_MAX (floor is > $100M). Yahoo is not consulted.
-    Returns (exclude, audit_row).
+
+def classify_wur(sym: str, name: str | None = None) -> str | None:
+    """'warrant' | 'unit' | 'right' | None. Name keywords first, then symbol suffix (-W/-WS/-WT/-U/-UN/-R/-RT)."""
+    n = name if name is not None else SEC_NAMES.get(sym, "")
+    if n:
+        if _RE_WARRANT.search(n):
+            return "warrant"
+        if _RE_UNIT_SPAC.search(n) or _RE_UNIT_STRUCT.search(n):
+            return "unit"
+        if _RE_RIGHT.search(n):
+            return "right"
+    m = _RE_SYM_SUFFIX.search(sym)
+    if m:
+        return {"W": "warrant", "WS": "warrant", "WT": "warrant", "WW": "warrant",
+                "U": "unit", "UN": "unit", "R": "right", "RT": "right"}[m.group(1)]
+    return None
+
+
+RATIO_LO, RATIO_HI = 0.5, 2.0   # implied price (market_cap_usd / shares) / close
+
+
+def mcap_decide(sym: str, d: pd.DataFrame | None, ref: dict[str, dict],
+                sec_type: str | None = None) -> tuple[bool, dict]:
+    """Gate rule (Philip 2026-12-14 16:02 + 23:03 JST), reference file only, no Yahoo:
+
+    0. warrant / unit / right -> excluded, market_cap_usd never used;
+    1. market_cap_usd + shares + close present: ratio = (market_cap_usd / shares) / close
+         ratio < 0.5  -> anomaly: decide on shares x close;
+         ratio > 2    -> keep market_cap_usd (mostly dual-class);
+         0.5..2       -> market_cap_usd;
+    2. market_cap_usd present (no shares or no close to test) -> market_cap_usd;
+    3. else shares x close (no close -> excluded);
+    4. neither -> excluded.
+    Excluded when mcap <= MCAP_MAX (floor is > $100M). Returns (exclude, audit_row).
     """
     r = ref.get(sym) or {}
     cap_ref, sh = r.get("mcap"), r.get("shares")
     close, bd = last_close(d)
-    row = {"symbol": sym, "shares": sh, "close": close, "bar_date": bd, "mcap": None}
-    if cap_ref is not None:
+    row = {"symbol": sym, "shares": sh, "close": close, "bar_date": bd, "mcap": None,
+           "ratio": None, "basis": "", "sec_type": sec_type or "", "market_cap_usd": cap_ref}
+    if sec_type:
+        row.update(source="none", reason=f"wur_{sec_type}", basis="warrant-unit-right", exclude=True)
+        return True, row
+    ratio = None
+    if cap_ref is not None and sh is not None and close is not None:
+        ratio = (cap_ref / sh) / close
+        row["ratio"] = ratio
+    if cap_ref is not None and not (ratio is not None and ratio < RATIO_LO):
         small = cap_ref <= MCAP_MAX
-        row.update(mcap=cap_ref, source="market_cap_usd",
+        row.update(mcap=cap_ref, source="market_cap_usd", basis="market_cap",
                    reason="market_cap_usd<=100M" if small else "market_cap_usd>100M", exclude=small)
     elif sh is None:
-        row.update(source="none", reason="no_mcap_no_shares", exclude=True)
+        row.update(source="none", basis="neither", reason="no_mcap_no_shares", exclude=True)
     elif close is None:
-        row.update(source="none", reason="no_close", exclude=True)
+        row.update(source="none", basis="neither", reason="no_close", exclude=True)
     else:
         cap = sh * close
         small = cap <= MCAP_MAX
-        row.update(mcap=cap, source="shares_x_close",
-                   reason="shares_x_close<=100M" if small else "shares_x_close>100M",
+        anomaly = ratio is not None and ratio < RATIO_LO
+        row.update(mcap=cap, source="shares_x_close", basis="anomaly<0.5" if anomaly else "shares_x_close",
+                   reason=("anomaly<0.5:" if anomaly else "") + ("shares_x_close<=100M" if small else "shares_x_close>100M"),
                    exclude=small)
     return bool(row["exclude"]), row
 
 
 def write_mcap_audit(rows: list[dict], out_dir: Path) -> None:
-    """Monthly-review artifacts: mcap_audit.csv (every screened name) and mcap_unknown_excluded.csv (neither market_cap_usd nor shares / no close)."""
+    """mcap_audit.csv (every screened name: source, basis, reason), mcap_unknown_excluded.csv
+    (neither market_cap_usd nor shares / no close) and mcap_wur_excluded.csv (warrant/unit/right)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = sorted(rows, key=lambda r: r["symbol"])
     fmt = lambda v: "" if v is None else (f"{v:.0f}" if isinstance(v, float) and v > 1e4 else str(v))
     with (out_dir / "mcap_audit.csv").open("w", encoding="utf-8") as f:
-        f.write("symbol,shares,close,bar_date,mcap,source,reason,excluded\n")
+        f.write("symbol,shares,close,bar_date,mcap,source,reason,excluded,basis,ratio,sec_type,market_cap_usd\n")
         for r in rows:
             f.write(",".join([r["symbol"], fmt(r["shares"]), fmt(r["close"]), r["bar_date"],
-                              fmt(r["mcap"]), r["source"], r["reason"], str(r["exclude"])]) + "\n")
+                              fmt(r["mcap"]), r["source"], r["reason"], str(r["exclude"]), r.get("basis", ""),
+                              "" if r.get("ratio") is None else f"{r['ratio']:.6g}", r.get("sec_type", ""),
+                              fmt(r.get("market_cap_usd"))]) + "\n")
     with (out_dir / "mcap_unknown_excluded.csv").open("w", encoding="utf-8") as f:
         f.write("symbol,reason\n")
         for r in rows:
-            if r["source"] == "none":
+            if r["reason"] in ("no_mcap_no_shares", "no_close"):
                 f.write(f"{r['symbol']},{r['reason']}\n")
+    with (out_dir / "mcap_wur_excluded.csv").open("w", encoding="utf-8") as f:
+        f.write("symbol,sec_type,name\n")
+        for r in rows:
+            if r.get("sec_type"):
+                nm = SEC_NAMES.get(r["symbol"], "").replace('"', "'")
+                f.write(f'{r["symbol"]},{r["sec_type"]},"{nm}"\n')
 
 
 # --- Yahoo download throttling / rate-limit retry (Philip 2026-11-11) ---------
@@ -817,13 +879,14 @@ def main() -> int:
         shares = load_reference()
         print(f"mcap check {len(data)} (reference market_cap_usd, else shares x close; ref n={len(shares)})", flush=True)
         for s in data:
-            exclude, row = mcap_decide(s, data.get(s), shares)
+            exclude, row = mcap_decide(s, data.get(s), shares, classify_wur(s))
             mcap_audit.append(row)
             if exclude:
                 gate_hits["04_mcap"].append(s)
         by = {}
         for r in mcap_audit:
             by[r["reason"]] = by.get(r["reason"], 0) + 1
+        print(f"MCAP_REF wur={sum(1 for r in mcap_audit if r['sec_type'])} names_loaded={len(SEC_NAMES)}", flush=True)
         print(f"MCAP_REF screened={len(mcap_audit)} excluded={len(gate_hits['04_mcap'])} reasons={by}", flush=True)
 
     # Drop gates not requested
