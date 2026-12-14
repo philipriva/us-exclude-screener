@@ -6,8 +6,8 @@ Formulas match us_exclude_screener_app.pyw (defaults):
 1. 日線 MCDX 籌碼 — SMA10(PC)<SMA10(LC)
 2. 日線 close < EMA200
 3. 日線 close < EMA50
-4. 市值 <= 100M (reference shares × session close for ALL names; no shares/close → excluded;
-   Philip 2026-12-13, direction c)
+4. 市值 <= 100M (reference market_cap_usd, else shares × session close; neither → excluded;
+   Philip 2026-12-14)
 5. 日線 TD Sequential — S2 only
 6. 週線 TD Sequential — S1+S2
 7. 週線主力能量 — 做空 > 做多
@@ -52,8 +52,8 @@ NASDAQ_LISTED = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 OTHER_LISTED = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
 N, SMA, BATCH = 100, 10, 150
 MCAP_MAX = 100_000_000
-# Philip 2026-12-13 13:56 JST (direction c): data/ALLUS_reference_market_cap.csv is the PRIMARY
-# market-cap source for every name: shares x session close; no shares -> excluded.
+# Philip 2026-12-13 13:56 JST (direction c) + 2026-12-14 16:02 JST: data/ALLUS_reference_market_cap.csv is the
+# ONLY market-cap source: market_cap_usd if present, else shares x session close; neither -> excluded.
 # Same load rules as ExtraScan write_zhuli_lm_store.load_shares. Yahoo is not used.
 MCAP_REF = Path(__file__).resolve().parent / "data" / "ALLUS_reference_market_cap.csv"
 DEFAULT_TD_D = {"S2"}
@@ -410,25 +410,35 @@ def td_match(df: pd.DataFrame, codes: set[str]) -> bool:
     return False
 
 
-def load_shares(path: Path = MCAP_REF) -> dict[str, float]:
-    """{ticker: shares_outstanding} from the reference CSV (rows without shares dropped).
+def load_reference(path: Path = MCAP_REF) -> dict[str, dict]:
+    """{ticker: {"mcap": market_cap_usd|None, "shares": shares_outstanding|None}}.
 
-    Same rules as ExtraScan write_zhuli_lm_store.load_shares: tickers upper-case
-    only (class-style rows with lowercase letters ignored), "." -> "-", shares > 0.
+    Key rules as ExtraScan write_zhuli_lm_store.load_shares: tickers upper-case
+    only (class-style rows with lowercase letters ignored), "." -> "-". A value
+    <= 0 or empty counts as absent. Rows with neither value are not keyed.
     """
     df = pd.read_csv(path, dtype={"ticker": str})
-    out: dict[str, float] = {}
-    for t, sh in zip(df["ticker"], pd.to_numeric(df["shares_outstanding"], errors="coerce")):
+    out: dict[str, dict] = {}
+    caps = pd.to_numeric(df["market_cap_usd"], errors="coerce")
+    shs = pd.to_numeric(df["shares_outstanding"], errors="coerce")
+    for t, cap, sh in zip(df["ticker"], caps, shs):
         if not isinstance(t, str):
             continue
         t = t.strip()
         if t != t.upper():
             continue
         t = t.replace(".", "-")
-        if pd.isna(sh) or sh <= 0:
+        cap = None if (pd.isna(cap) or cap <= 0) else float(cap)
+        sh = None if (pd.isna(sh) or sh <= 0) else float(sh)
+        if cap is None and sh is None:
             continue
-        out[t] = float(sh)
+        out[t] = {"mcap": cap, "shares": sh}
     return out
+
+
+def load_shares(path: Path = MCAP_REF) -> dict[str, float]:
+    """{ticker: shares_outstanding} (compat helper over load_reference)."""
+    return {t: v["shares"] for t, v in load_reference(path).items() if v["shares"] is not None}
 
 
 def last_close(d: pd.DataFrame | None) -> tuple[float | None, str]:
@@ -442,18 +452,26 @@ def last_close(d: pd.DataFrame | None) -> tuple[float | None, str]:
     return float(c.iloc[-1]), str(bar_date(c.index[-1]))
 
 
-def mcap_decide(sym: str, d: pd.DataFrame | None, shares: dict[str, float]) -> tuple[bool, dict]:
-    """Primary rule (Philip 2026-12-13 13:56 JST, direction c), for ALL names.
+def mcap_decide(sym: str, d: pd.DataFrame | None, ref: dict[str, dict]) -> tuple[bool, dict]:
+    """Gate rule (Philip 2026-12-14 16:02 JST), for ALL names, reference file only:
 
-    mcap = reference shares x latest close. Excluded (04_mcap) when
-    mcap <= MCAP_MAX, or no shares, or no close. Yahoo is not consulted.
+    1. reference market_cap_usd present -> decide on it (no close needed);
+    2. else reference shares_outstanding present -> shares x latest close
+       (no close -> excluded);
+    3. else neither -> excluded.
+    Excluded when mcap <= MCAP_MAX (floor is > $100M). Yahoo is not consulted.
     Returns (exclude, audit_row).
     """
-    sh = shares.get(sym)
+    r = ref.get(sym) or {}
+    cap_ref, sh = r.get("mcap"), r.get("shares")
     close, bd = last_close(d)
     row = {"symbol": sym, "shares": sh, "close": close, "bar_date": bd, "mcap": None}
-    if sh is None:
-        row.update(source="none", reason="no_shares", exclude=True)
+    if cap_ref is not None:
+        small = cap_ref <= MCAP_MAX
+        row.update(mcap=cap_ref, source="market_cap_usd",
+                   reason="market_cap_usd<=100M" if small else "market_cap_usd>100M", exclude=small)
+    elif sh is None:
+        row.update(source="none", reason="no_mcap_no_shares", exclude=True)
     elif close is None:
         row.update(source="none", reason="no_close", exclude=True)
     else:
@@ -466,7 +484,7 @@ def mcap_decide(sym: str, d: pd.DataFrame | None, shares: dict[str, float]) -> t
 
 
 def write_mcap_audit(rows: list[dict], out_dir: Path) -> None:
-    """Monthly-review artifacts: mcap_audit.csv (every screened name) and mcap_unknown_excluded.csv (no shares / no close)."""
+    """Monthly-review artifacts: mcap_audit.csv (every screened name) and mcap_unknown_excluded.csv (neither market_cap_usd nor shares / no close)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = sorted(rows, key=lambda r: r["symbol"])
     fmt = lambda v: "" if v is None else (f"{v:.0f}" if isinstance(v, float) and v > 1e4 else str(v))
@@ -478,7 +496,7 @@ def write_mcap_audit(rows: list[dict], out_dir: Path) -> None:
     with (out_dir / "mcap_unknown_excluded.csv").open("w", encoding="utf-8") as f:
         f.write("symbol,reason\n")
         for r in rows:
-            if r["reason"] in ("no_shares", "no_close"):
+            if r["source"] == "none":
                 f.write(f"{r['symbol']},{r['reason']}\n")
 
 
@@ -796,8 +814,8 @@ def main() -> int:
 
     mcap_audit: list[dict] = []
     if "04_mcap" in want:
-        shares = load_shares()
-        print(f"mcap check {len(data)} (reference shares x close; ref n={len(shares)})", flush=True)
+        shares = load_reference()
+        print(f"mcap check {len(data)} (reference market_cap_usd, else shares x close; ref n={len(shares)})", flush=True)
         for s in data:
             exclude, row = mcap_decide(s, data.get(s), shares)
             mcap_audit.append(row)
